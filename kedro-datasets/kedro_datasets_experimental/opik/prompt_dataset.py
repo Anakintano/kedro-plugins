@@ -92,6 +92,8 @@ class PromptDataset(AbstractDataset):
           filepath: data/prompts/production.yaml
           prompt_name: customer_support_v1
           sync_policy: remote
+          load_args:
+            version: 3  # Pin v3 instead of loading the latest version
           mode: sdk
         ```
 
@@ -151,8 +153,9 @@ class PromptDataset(AbstractDataset):
                 - "langchain": Returns ChatPromptTemplate object
             credentials: Dictionary with Opik client configuration. Keys may include
                 'api_key', 'workspace', 'project_name', etc.
-            load_args: Dictionary with loading parameters. Currently reserved for future use
-                when Opik supports version/label retrieval.
+            load_args: For remote or strict sync, use a version (3 or "v3") or
+                a label (an Opik environment), not both. Requires an Opik SDK
+                that supports version or environment on get_prompt().
             save_args: Dictionary with saving parameters. Keys may include:
                 - metadata: Additional metadata to store with the prompt
             **opik_kwargs: Additional kwargs passed to Opik client initialisation.
@@ -298,10 +301,27 @@ class PromptDataset(AbstractDataset):
         Returns:
             Tuple of (Prompt object or None, prompt data as str/list or None).
         """
-        try:
-            # TODO: If Opik supports version/label in the future, add logic here to fetch prompt by version/label using self._load_args.
+        selectors = {}
+        if self._sync_policy != "local":
+            version = self._load_args.get("version")
+            label = self._load_args.get("label")
+            if version is not None and label is not None:
+                raise DatasetError(
+                    "Specify only one of load_args.version and load_args.label."
+                )
+            if version is not None:
+                selectors["version"] = (
+                    f"v{version}" if isinstance(version, int) else version
+                )
+            elif label is not None:
+                selectors["environment"] = label
 
-            opik_prompt = self._opik_client.get_prompt(name=self._prompt_name)
+        try:
+            opik_prompt = self._opik_client.get_prompt(
+                name=self._prompt_name, **selectors
+            )
+            if opik_prompt is None:
+                return None, None
             prompt_data = opik_prompt.prompt
 
             # Try to parse JSON if it's a string
@@ -313,6 +333,10 @@ class PromptDataset(AbstractDataset):
 
             return opik_prompt, prompt_data
         except Exception as e:
+            if selectors:
+                raise DatasetError(
+                    f"Could not fetch the selected Opik prompt: {e}"
+                ) from e
             logger.debug(f"Could not fetch prompt from Opik: {e}")
             return None, None
 
@@ -539,6 +563,8 @@ class PromptDataset(AbstractDataset):
         # Try to fetch from Opik with error handling
         try:
             opik_prompt, prompt_data = self._get_prompt_data()
+        except DatasetError:
+            raise
         except (ConnectionError, TimeoutError) as e:
             logger.warning(
                 f"Network error when fetching prompt '{self._prompt_name}' from Opik: {e}. "

@@ -144,7 +144,7 @@ class TestPromptDatasetInit:
     ):
         """Test initialisation with all parameters."""
 
-        load_args = {"version": 1}  # For future use
+        load_args = {"version": 1}
         save_args = {"metadata": {"environment": "test"}}
 
         dataset = PromptDataset(
@@ -378,6 +378,69 @@ class TestPromptDatasetLoad:
         assert result == mock_opik_prompt
         assert mock_opik.get_prompt.call_count >= 1
 
+    @pytest.mark.parametrize("policy", ["remote", "strict"])
+    @pytest.mark.parametrize(
+        ("args", "opik_args"),
+        [
+            ({"version": 3}, {"version": "v3"}),
+            ({"version": "v3"}, {"version": "v3"}),
+            ({"label": "stage"}, {"environment": "stage"}),
+            ({}, {}),
+        ],
+    )
+    def test_load_selector(
+        self,
+        *,
+        filepath_json_text,
+        mock_opik,
+        mock_credentials,
+        policy,
+        args,
+        opik_args,
+    ):
+        prompt = Mock(prompt=json.loads(Path(filepath_json_text).read_text()))
+        mock_opik.get_prompt.return_value = prompt
+        ds = PromptDataset(
+            filepath=filepath_json_text,
+            prompt_name="example",
+            credentials=mock_credentials,
+            sync_policy=policy,
+            load_args=args,
+        )
+        assert ds.load() is prompt
+        mock_opik.get_prompt.assert_called_once_with(name="example", **opik_args)
+
+    def test_conflicting_selectors(
+        self, filepath_json_text, mock_opik, mock_credentials
+    ):
+        ds = PromptDataset(
+            filepath=filepath_json_text,
+            prompt_name="example",
+            credentials=mock_credentials,
+            sync_policy="remote",
+            load_args={"version": 1, "label": "stage"},
+        )
+        with pytest.raises(DatasetError, match="Specify only one"):
+            ds.load()
+        mock_opik.get_prompt.assert_not_called()
+
+    def test_missing_sdk_selector_does_not_fall_back(
+        self, filepath_json_text, mock_opik, mock_credentials
+    ):
+        mock_opik.get_prompt.side_effect = TypeError(
+            "unexpected keyword argument 'version'"
+        )
+        ds = PromptDataset(
+            filepath=filepath_json_text,
+            prompt_name="example",
+            credentials=mock_credentials,
+            sync_policy="remote",
+            load_args={"version": 3},
+        )
+        with pytest.raises(DatasetError, match="unexpected keyword argument 'version'"):
+            ds.load()
+        mock_opik.get_prompt.assert_called_once_with(name="example", version="v3")
+
     def test_load_langchain_mode_chat(self, opik_dataset, mock_opik, mock_opik_prompt):
         """Test successful load in LangChain mode with chat prompt."""
         mock_opik.get_prompt.return_value = mock_opik_prompt
@@ -446,6 +509,7 @@ class TestPromptDatasetLoad:
         ) as mock_logger:
             dataset.load()
 
+            mock_opik.get_prompt.assert_called_with(name="test-prompt")
             # Check that at least one warning contains "Ignoring load_args"
             warning_calls = [call[0][0] for call in mock_logger.warning.call_args_list]
             assert any("Ignoring load_args" in msg for msg in warning_calls), (
